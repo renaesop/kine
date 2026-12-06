@@ -24,6 +24,8 @@ import (
 const minCompactBatchSize = 100
 
 type SQLLog struct {
+	// WatchRevisions optionally supplies remote commit hints to the SQL poller.
+	WatchRevisions func(context.Context, func(int64))
 	sync.RWMutex
 
 	d                     server.Dialect
@@ -530,6 +532,9 @@ func (s *SQLLog) startWatch() (chan server.EventBatch, error) {
 	c := make(chan server.EventBatch)
 	s.wg.Add(1)
 	go s.poll(c, pollStart)
+	if s.WatchRevisions != nil {
+		s.wg.Go(func() { s.WatchRevisions(s.ctx, s.notifyRevision) })
+	}
 	return c, nil
 }
 
@@ -573,8 +578,8 @@ func (s *SQLLog) poll(result chan server.EventBatch, pollStart int64) {
 			stmt, err = s.d.PrepareAfter(s.ctx, s.pollBatchSize)
 			if err != nil {
 				logrus.Errorf("Failed to prepare to list latest changes: %v", err)
+				continue
 			}
-			continue
 		}
 
 		rows, err := s.d.QueryAfter(s.ctx, stmt, pollRevision)

@@ -74,6 +74,10 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		return false, nil, err
 	}
 
+	cdcConfig, err := binlogConfig(config, tlsConfig)
+	if err != nil {
+		return false, nil, err
+	}
 	connector, err := mysql.NewConnector(config)
 	if err != nil {
 		return false, nil, err
@@ -150,7 +154,13 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		return false, nil, err
 	}
 
-	return true, logstructured.New(sqllog.New(dialect, wg, cfg)), nil
+	log := sqllog.New(dialect, wg, cfg)
+	if cdcConfig != nil {
+		log.WatchRevisions = func(ctx context.Context, notify func(int64)) {
+			watchBinlog(ctx, dialect.DB, *cdcConfig, config.DBName, notify)
+		}
+	}
+	return true, logstructured.New(log), nil
 }
 
 func setup(db *sql.DB) error {

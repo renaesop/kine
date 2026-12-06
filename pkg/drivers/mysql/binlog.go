@@ -1,0 +1,169 @@
+package mysql
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"strconv"
+	"time"
+
+	binmysql "github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/go-sql-driver/mysql"
+	"github.com/sirupsen/logrus"
+)
+
+func binlogConfig(dsn *mysql.Config, backendTLS *tls.Config) (*replication.BinlogSyncerConfig, error) {
+	raw, ok := dsn.Params["kineCDCServerID"]
+	if !ok {
+		return nil, nil
+	}
+	delete(dsn.Params, "kineCDCServerID")
+	id, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || id == 0 {
+		return nil, errors.New("kineCDCServerID must be a unique nonzero uint32")
+	}
+
+	cfg := &replication.BinlogSyncerConfig{
+		ServerID:         uint32(id),
+		Flavor:           "mysql",
+		Host:             dsn.Addr,
+		User:             dsn.User,
+		Password:         dsn.Passwd,
+		TLSConfig:        dsn.TLS,
+		VerifyChecksum:   true,
+		DisableRetrySync: true,
+		EventCacheCount:  16,
+		HeartbeatPeriod:  5 * time.Second,
+		ReadTimeout:      15 * time.Second,
+		Logger:           slog.New(slog.DiscardHandler),
+	}
+	if cfg.TLSConfig == nil && backendTLS != nil {
+		cfg.TLSConfig = backendTLS.Clone()
+	}
+	if dsn.Net == "tcp" {
+		host, port, err := net.SplitHostPort(dsn.Addr)
+		if err != nil {
+			return nil, err
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil, fmt.Errorf("invalid MySQL CDC port %q", port)
+		}
+		cfg.Host, cfg.Port = host, uint16(n)
+		if cfg.TLSConfig != nil && cfg.TLSConfig.ServerName == "" {
+			cfg.TLSConfig = cfg.TLSConfig.Clone()
+			cfg.TLSConfig.ServerName = host
+		}
+	} else if dsn.Net != "unix" {
+		return nil, fmt.Errorf("unsupported MySQL CDC network %q", dsn.Net)
+	}
+	return cfg, nil
+}
+
+// Reattach at the current end of the binlog. SQL polling remains active during
+// disconnects and reads every revision after its own cursor on the next wakeup.
+func watchBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerConfig, schema string, notify func(int64)) {
+	for ctx.Err() == nil {
+		err := streamBinlog(ctx, db, cfg, schema, notify)
+		if ctx.Err() != nil {
+			return
+		}
+		logrus.Warnf("MySQL CDC disconnected, continuing SQL polling: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func streamBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerConfig, schema string, notify func(int64)) error {
+	pos, err := binlogPosition(ctx, db)
+	if err != nil {
+		return err
+	}
+	// Skip value decoding for changes outside this backend, including
+	// physical deletes from compaction. Kine logical deletes are inserts.
+	cfg.RowsEventDecodeFunc = func(rows *replication.RowsEvent, data []byte) error {
+		pos, err := rows.DecodeHeader(data)
+		if err != nil || rows.Type() != replication.EnumRowsEventTypeInsert ||
+			string(rows.Table.Schema) != schema || string(rows.Table.Table) != "kine" {
+			return err
+		}
+		return rows.DecodeData(pos, data)
+	}
+	syncer := replication.NewBinlogSyncer(cfg)
+	defer syncer.Close()
+	stream, err := syncer.StartSync(pos)
+	if err != nil {
+		return err
+	}
+	logrus.Infof("Watching MySQL binlog for %s.kine", schema)
+	var maxRev int64
+	for {
+		event, err := stream.GetEvent(ctx)
+		if err != nil {
+			return err
+		}
+		observeCommit(event.Event, &maxRev, notify)
+	}
+}
+
+func observeCommit(event replication.Event, maxRev *int64, notify func(int64)) {
+	switch e := event.(type) {
+	case *replication.RowsEvent:
+		for _, row := range e.Rows {
+			if len(row) == 0 {
+				continue
+			}
+			// Signedness metadata is optional in the MySQL binlog.
+			switch id := row[0].(type) {
+			case int64:
+				*maxRev = max(*maxRev, id)
+			case uint64:
+				*maxRev = max(*maxRev, int64(id))
+			}
+		}
+	case *replication.XIDEvent:
+		if *maxRev > 0 {
+			notify(*maxRev)
+		}
+		*maxRev = 0
+	case *replication.TransactionPayloadEvent:
+		for _, inner := range e.Events {
+			observeCommit(inner.Event, maxRev, notify)
+		}
+	case *replication.QueryEvent:
+		// A new transaction cannot inherit a hint from a previous one.
+		*maxRev = 0
+	}
+}
+
+func binlogPosition(ctx context.Context, db *sql.DB) (binmysql.Position, error) {
+	rows, err := db.QueryContext(ctx, "SHOW BINARY LOG STATUS")
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) && myErr.Number == 1064 {
+		// MySQL versions before 8.4 use the old statement name.
+		rows, err = db.QueryContext(ctx, "SHOW MASTER STATUS")
+	}
+	var pos binmysql.Position
+	if err != nil {
+		return pos, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return pos, err
+		}
+		return pos, errors.New("MySQL binary logging is disabled")
+	}
+	// The remaining columns describe filters and the executed GTID set.
+	var filterDB, ignoreDB, gtids sql.RawBytes
+	err = rows.Scan(&pos.Name, &pos.Pos, &filterDB, &ignoreDB, &gtids)
+	return pos, err
+}
