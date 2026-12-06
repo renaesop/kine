@@ -27,17 +27,26 @@ func TestCommitBatch(t *testing.T) {
 			b.add(int64(i + 2))
 		}
 		b.add(7) // a lower revision can commit later
-		check(1)
-		time.Sleep(time.Millisecond)
+		check(1, 2)
+		time.Sleep(2 * time.Millisecond)
 		synctest.Wait()
 		check(16)
 		time.Sleep(time.Second)
 		b.add(17)
 		check(17)
 		b.add(18)
+		check(18)
+		b.add(19)
 		b.flush() // disconnect with a pending tail
 		time.Sleep(time.Second)
 		synctest.Wait()
-		check(18)
+		check(19)
+		// Every adjacent pair is closer than the window, but no sliding
+		// window contains three commits. They must all wake immediately.
+		for rev := int64(20); rev < 26; rev++ {
+			b.add(rev)
+			check(rev)
+			time.Sleep(10 * time.Millisecond)
+		}
 	})
 }

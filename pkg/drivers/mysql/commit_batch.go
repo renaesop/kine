@@ -5,28 +5,34 @@ import (
 	"time"
 )
 
-// commitBatch wakes the poller immediately when idle. During a burst, a
+// commitBatch wakes the poller immediately for sparse commits. During a burst, a
 // single timer delivers the largest pending hint at the next window boundary.
 // Hints only wake SQL; the contiguous watch cursor determines what to deliver.
 type commitBatch struct {
 	window time.Duration
 	notify func(int64)
 
-	mu      sync.Mutex
-	next    time.Time
-	timer   *time.Timer
-	pending int64
+	mu sync.Mutex
+	// Timestamps of the two previous commits, independent of wakeup times.
+	previous, latest time.Time
+	next             time.Time
+	timer            *time.Timer
+	pending          int64
 }
 
 func (b *commitBatch) add(rev int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// Three matching commits in a rolling window justify sharing a wakeup.
+	now := time.Now()
+	dense := !b.previous.IsZero() && now.Sub(b.previous) < b.window
+	b.previous, b.latest = b.latest, now
 	b.pending = max(b.pending, rev)
 	if b.timer != nil {
 		return
 	}
-	if delay := time.Until(b.next); delay > 0 {
+	if delay := b.next.Sub(now); dense && delay > 0 {
 		b.timer = time.AfterFunc(delay, b.flush)
 		return
 	}

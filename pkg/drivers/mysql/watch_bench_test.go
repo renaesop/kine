@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	writes   = flag.Int("watch-writes", 300, "number of keys to create")
-	period   = flag.Duration("watch-period", 20*time.Millisecond, "target time between writes (0 for burst)")
-	interval = flag.Duration("watch-poll", time.Second, "reader SQL poll interval")
+	writes    = flag.Int("watch-writes", 300, "number of keys to create")
+	groupSize = flag.Int("watch-group-size", 1, "writes per scheduled group")
+	period    = flag.Duration("watch-period", 20*time.Millisecond, "target time between groups (0 for burst)")
+	interval  = flag.Duration("watch-poll", time.Second, "reader SQL poll interval")
 )
 
 // Run against a dedicated, disposable MySQL server. The two backends share a
@@ -30,7 +31,7 @@ func TestCrossInstanceWatchLoad(t *testing.T) {
 	if writerDSN == "" || readerDSN == "" {
 		t.Skip("set KINE_BENCH_WRITER_DSN and KINE_BENCH_READER_DSN")
 	}
-	if *writes < 1 || *period < 0 || *interval <= 0 {
+	if *groupSize < 1 || *writes < 1 || *period < 0 || *interval <= 0 {
 		t.Fatal("invalid watch load parameters")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), *period*time.Duration(*writes)+2*time.Minute)
@@ -77,7 +78,7 @@ func TestCrossInstanceWatchLoad(t *testing.T) {
 	starts, revisions := make([]time.Time, *writes), make([]int64, *writes)
 	value := make([]byte, 256)
 	for i := range starts {
-		time.Sleep(time.Until(start.Add(time.Duration(i) * *period)))
+		time.Sleep(time.Until(start.Add(time.Duration(i / *groupSize) * *period)))
 		starts[i] = time.Now()
 		rev, err := writer.Create(ctx, fmt.Sprintf("%s%d", prefix, i), value, 0)
 		if err != nil {

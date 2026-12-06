@@ -26,10 +26,12 @@ connection can read binlog data for the entire source. It uses the endpoint
 credentials and TLS settings. [MySQL replication account](https://dev.mysql.com/doc/refman/8.0/en/replication-howto-repuser.html) · [Binary log status](https://dev.mysql.com/doc/refman/8.4/en/show-binary-log-status.html)
 
 One listener per backend follows committed inserts into its `kine` table.
-The first commit after an idle window wakes the SQL reader immediately.
-Further commits share one wakeup at the end of the window, including a final
-partial batch when writes stop. The default `kineCDCBatchWindow=16ms` limits
-binlog-triggered wakeups during sustained writes. Append
+With the default `kineCDCBatchWindow=16ms`, the listener tracks the arrival
+times of matching transaction commits. One or two commits in a rolling window
+wake the SQL reader immediately. When three arrive within the window, hints
+share the next wakeup, due one window after the last notification. Later
+arrivals cannot extend an open batch. The timer flushes the tail even if
+writes stop, and sparse traffic resumes immediate notifications. Append
 `&kineCDCBatchWindow=0` to the CDC endpoint for immediate per-commit wakeups,
 or use a positive Go duration to tune the latency/query-count tradeoff.
 Local-write notifications and the periodic SQL fallback operate independently.
