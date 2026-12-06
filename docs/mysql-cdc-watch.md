@@ -1,0 +1,50 @@
+# MySQL CDC watch 性能报告
+
+在 SQM2270 的 MySQL 8.0.45 上，写入端和 watch 端使用独立 Kine 后端。每秒创建 50 个键时，默认 1 s 轮询的 p95 为 955.66 ms，CDC 的 p95 为 6.70 ms。代价是活跃窗口内的 SELECT 从 312 次增至 610 次。把上游读端轮询调至 5 ms 也能获得毫秒级延迟，代价主要出现在空闲时，每 3 秒要执行 603 次 SELECT。CDC 保持默认轮询周期，同一窗口执行 6 次 SELECT。
+
+## 实测结果
+
+每个单元格是三轮独立运行的中位数。延迟从调用写端 `Create` 前计到读端收到该键的 watch 事件，包含写事务耗时。交付率从第一笔写入前计到最后一个事件抵达。SELECT 为隔离 MySQL 实例的全局 `Com_select` 增量，覆盖写、读两个后端，不包含 binlog 网络流量。各轮数据见 [CSV](mysql-cdc-watch.csv)。
+
+| 负载 | 读端 | p50 ms | p95 ms | p99 ms | 交付事件/s | 活跃期 SELECT | 空闲 3 s SELECT |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 50 次/s，300 次 | 上游 1 s | 496.38 | 955.66 | 995.84 | 50.0 | 312 | 6 |
+| | 上游 5 ms | 6.54 | 8.00 | 11.05 | 50.1 | 1,503 | 603 |
+| | CDC + 1 s | 5.61 | 6.70 | 7.39 | 50.1 | 610 | 6 |
+| 连续串行写，1,500 次 | 上游 1 s | 504.92 | 961.18 | 996.64 | 214.4 | 1,514 | 6 |
+| | 上游 5 ms | 6.92 | 9.30 | 11.96 | 249.5 | 2,705 | 603 |
+| | CDC + 1 s | 5.08 | 6.38 | 8.18 | 234.1 | 3,009 | 6 |
+
+默认轮询能把同一秒的多个提交合并成一次读取。CDC 更早唤醒读端，在这两个负载下执行了更多查询。连续写入时，上游 5 ms 组的交付率最高，CDC 的尾延迟最低。连续写使用单个同步写入者，交付率还受最后一批事件等待轮询的时间影响，不能据此估算多写者的饱和吞吐。
+
+## 环境和口径
+
+- 2026-12-06，Ubuntu 24.04.4，Linux 6.17.0-23-generic，Intel N150 四核，约 15.4 GiB 内存，SATA SSD。Tailscale 用于控制实验。数据库和两个后端通过本机 Unix socket 通信。
+- 系统自带的 MySQL 8.0.45，单独的数据目录，InnoDB，ROW/FULL，`sync_binlog=1`，`innodb_flush_log_at_trx_commit=1`，性能测试关闭事务压缩。
+- Go 1.26.11，linux/amd64，CGO 关闭。两组轮询使用 [上游 bedbed5](https://github.com/k3s-io/kine/commit/bedbed5a6d4ceefeb749d11554db991c116bdac3) 的生产代码。CDC 使用本分支的连续 revision 游标。写端始终关闭 CDC 并使用 1 s 轮询。
+- 每轮新建数据库，两个后端各自维护 SQL 连接池、poll 循环和 broadcaster。同一进程的单调时钟用于计时。预热 2 s，空闲采样 3 s，然后写唯一键、256 B 值。批量上限 500，自动压缩历史记录的后台任务关闭。每轮校验收到的键、revision 与写入返回值逐项一致。
+- 18 轮合计交付并校验 16,200 个事件。上游两组数据来自第一次对照实验，CDC 六轮在加入乱序保护后重跑。测试覆盖跨实例后端 watch，应用 gRPC 编解码、跨主机 RTT、启动扫描耗时和 Kubernetes apiserver 负载均未计入表中。
+
+## revision 乱序与恢复验证
+
+MySQL 可以先为事务 A 分配 revision N，却先提交带 N+1 的事务 B。binlog 中的先后顺序描述事务提交，Kine 客户端需要按 revision 收到事件。CDC 将每个已提交事务中最大的 Kine insert ID 作为唤醒提示。只有 SQL 读到连续的已提交行，watch 游标才会推进。历史 watch 的初始批次也受这个游标约束。[上游 watch 管线 #746](https://github.com/k3s-io/kine/pull/746)
+
+- **先提交 N+1。** 用两个 MySQL 连接保留 N 所在事务，提交 N+1，将 InnoDB 锁等待超时设为 1 s。N 保持未提交 2.5 s。已运行的 watch、此时从 N 回放的 watch、以及在缺口期间冷启动的后端均停在 N 之前。提交 N 后，两个事件依序交付。回滚 N 时，读端写入内部填充行，客户只收到 N+1。
+- **冷启动。** 首次建立共享 watch 时，在一个 SQL 快照中查找 compaction 边界之后第一个缺失的 ID。启动成本随保留的行数增长。活跃 watch 遇到尚未结束的低 revision 事务时，后续事件的延迟也会随之增长。
+- **etcd 客户端。** 通过真实 gRPC watch 校验 create、update、delete、PrevKV 和过滤其他键后的 progress revision。读端兜底周期设为 1 分钟，测试在 12 秒期限内完成。在开启 MySQL 事务压缩、读端只有测试库权限及两项全局复制权限时重复通过。
+- **断线。** 在 50 次/s 的写入过程中断开隔离实例唯一的 Binlog Dump 连接。日志记录断开后约 5 秒重新接入，期间继续按 1 s 轮询交付。600 个事件全部按序抵达，含断线窗口的 p95 为 856.81 ms，p99 为 976.08 ms。
+
+## 复现
+
+使用启用了 ROW binlog 的独立 MySQL 8 实例，账号可创建测试数据库。每轮为 `KINE_BENCH_WRITER_DSN` 指定新的库名。读端的 `kineCDCServerID` 必须在复制拓扑内唯一。下面为 CDC 稳定负载和语义测试。
+
+```sh
+export KINE_BENCH_WRITER_DSN='root@unix(/path/to/private/mysql.sock)/bench_cdc_paced_1'
+export KINE_BENCH_READER_DSN="${KINE_BENCH_WRITER_DSN}?kineCDCServerID=321"
+
+go test -v -count=1 ./pkg/drivers/mysql -run '^TestCrossInstanceWatchLoad$' \
+    -args -watch-writes=300 -watch-period=20ms -watch-poll=1s
+go test -v -count=1 ./pkg/drivers/mysql -run '^TestCDC'
+```
+
+连续写使用 `-watch-writes=1500 -watch-period=0`。复现上游两组时，在上述上游提交的独立 checkout 中复制本分支的 `pkg/drivers/mysql/watch_bench_test.go`，将读端 DSN 设为与写端相同，分别传入 `-watch-poll=1s` 和 `-watch-poll=5ms`。每组运行三次，取每项指标的中位数。
