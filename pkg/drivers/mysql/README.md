@@ -35,3 +35,10 @@ collect missed rows during the outage and after reconnect.
 
 Omit the parameter to use polling alone. See the
 [latency, throughput and SQL query measurements](../../../docs/mysql-cdc-watch.md).
+
+In CDC mode the reader starts at the contiguous prefix of retained revisions.
+The initial query scans IDs above the compaction boundary once per backend
+watch loop. A high binlog ID can arrive before a lower transaction commits.
+Live delivery and historical watch catch-up stop at the contiguous cursor.
+The reader waits for the lower row or an InnoDB gap-fill insert to resolve the
+hole. Long-running transactions can therefore delay subsequent watch events.

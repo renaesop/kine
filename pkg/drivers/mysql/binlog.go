@@ -65,11 +65,33 @@ func binlogConfig(dsn *mysql.Config, backendTLS *tls.Config) (*replication.Binlo
 	return cfg, nil
 }
 
+type binlogWatcher struct {
+	db     *sql.DB
+	cfg    replication.BinlogSyncerConfig
+	schema string
+}
+
+// An open transaction can own an ID below MAX(id). Find the contiguous
+// prefix in one consistent snapshot, ignoring holes left by compaction.
+func (w *binlogWatcher) StartRevision(ctx context.Context) (int64, error) {
+	var revision int64
+	err := w.db.QueryRowContext(ctx, `
+		WITH boundary AS (
+			SELECT COALESCE(MAX(prev_revision),0) AS compact FROM kine WHERE name = 'compact_rev_key'
+		), retained AS (
+			SELECT id, compact + ROW_NUMBER() OVER (ORDER BY id) AS expected
+			FROM kine JOIN boundary ON id > compact
+		)
+		SELECT COALESCE((SELECT MIN(expected) - 1 FROM retained WHERE id <> expected),
+		                (SELECT MAX(id) FROM kine), 0)`).Scan(&revision)
+	return revision, err
+}
+
 // Reattach at the current end of the binlog. SQL polling remains active during
 // disconnects and reads every revision after its own cursor on the next wakeup.
-func watchBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerConfig, schema string, notify func(int64)) {
+func (w *binlogWatcher) Watch(ctx context.Context, notify func(int64)) {
 	for ctx.Err() == nil {
-		err := streamBinlog(ctx, db, cfg, schema, notify)
+		err := streamBinlog(ctx, w.db, w.cfg, w.schema, notify)
 		if ctx.Err() != nil {
 			return
 		}
@@ -103,6 +125,13 @@ func streamBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerC
 	if err != nil {
 		return err
 	}
+	// Cover commits between poll initialization (or disconnect) and the
+	// position sampled above. Any later commit is already in this stream.
+	var latest int64
+	if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM kine").Scan(&latest); err != nil {
+		return err
+	}
+	notify(latest)
 	logrus.Infof("Watching MySQL binlog for %s.kine", schema)
 	var maxRev int64
 	for {

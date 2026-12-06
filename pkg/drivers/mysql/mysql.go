@@ -156,9 +156,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 
 	log := sqllog.New(dialect, wg, cfg)
 	if cdcConfig != nil {
-		log.WatchRevisions = func(ctx context.Context, notify func(int64)) {
-			watchBinlog(ctx, dialect.DB, *cdcConfig, config.DBName, notify)
-		}
+		log.RevisionWatcher = &binlogWatcher{db: dialect.DB, cfg: *cdcConfig, schema: config.DBName}
 	}
 	return true, logstructured.New(log), nil
 }

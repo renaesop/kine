@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"fmt"
 	"net"
 	"os"
@@ -144,5 +145,120 @@ func TestCDCWatchProgress(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Hold an inserted row across a later commit and multiple lock wait timeouts.
+// Exercise an established watch, a historical watch opened inside the gap,
+// and a backend first attached while the higher ID is already visible.
+func TestCDCOutOfOrderCommit(t *testing.T) {
+	writerDSN, readerDSN := os.Getenv("KINE_BENCH_WRITER_DSN"), os.Getenv("KINE_BENCH_READER_DSN")
+	if writerDSN == "" || !strings.Contains(readerDSN, "kineCDCServerID=") {
+		t.Skip("set test database DSNs and enable CDC on the reader")
+	}
+	for _, scenario := range []string{"live", "cold", "rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			cold := scenario == "cold"
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			var wg sync.WaitGroup
+			defer func() { cancel(); wg.Wait() }()
+			db, err := sql.Open("mysql", writerDSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(ctx, "SELECT 1 FROM kine LIMIT 1"); err != nil {
+				// Create the schema for a fresh integration database.
+				startBackend(t, ctx, &wg, writerDSN, time.Hour)
+			}
+			var reader server.Backend
+			var watches []server.WatchResult
+			startReader := func() {
+				reader = startBackend(t, ctx, &wg, readerDSN+"&innodb_lock_wait_timeout=1", 250*time.Millisecond)
+				watches = append(watches, reader.Watch(ctx, 0))
+			}
+			if !cold {
+				startReader()
+			}
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			prefix := fmt.Sprintf("/cdc-order/%d/", time.Now().UnixNano())
+			const insert = "INSERT INTO kine(name,created,deleted,create_revision,prev_revision,lease) VALUES(?,1,0,0,0,0)"
+			r, err := tx.ExecContext(ctx, insert, prefix+"low")
+			if err != nil {
+				t.Fatal(err)
+			}
+			low, err := r.LastInsertId()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err = db.ExecContext(ctx, insert, prefix+"high")
+			if err != nil {
+				t.Fatal(err)
+			}
+			high, err := r.LastInsertId()
+			if err != nil || high != low+1 {
+				t.Fatalf("expected adjacent IDs, got %d and %d (%v)", low, high, err)
+			}
+			if cold {
+				startReader()
+			}
+			watches = append(watches, reader.Watch(ctx, low))
+			// The SQL history scan can see high now. No watch may claim it.
+			for _, w := range watches {
+				if w.CurrentRevision >= low {
+					t.Fatalf("initial watch cursor %d crossed unresolved %d", w.CurrentRevision, low)
+				}
+			}
+			time.Sleep(2500 * time.Millisecond)
+			for _, w := range watches {
+			drain:
+				for {
+					select {
+					case b, ok := <-w.Eventc:
+						if !ok || b.CurrentRev >= low {
+							t.Fatalf("premature batch %+v", b)
+						}
+					default:
+						break drain
+					}
+				}
+			}
+			first := low
+			if scenario == "rollback" {
+				err = tx.Rollback()
+				first = high // the poller inserts a hidden fill for low
+			} else {
+				err = tx.Commit()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range watches {
+				expected := first
+				for expected <= high {
+					select {
+					case b, ok := <-w.Eventc:
+						if !ok {
+							t.Fatal("watch closed")
+						}
+						for _, e := range b.Events {
+							if e.KV.ModRevision < low {
+								continue
+							}
+							if e.KV.ModRevision != expected || !strings.HasPrefix(e.KV.Key, prefix) {
+								t.Fatalf("expected %d, got %d", expected, e.KV.ModRevision)
+							}
+							expected++
+						}
+					case <-ctx.Done():
+						t.Fatalf("missing revision %d", expected)
+					}
+				}
+			}
+		})
 	}
 }

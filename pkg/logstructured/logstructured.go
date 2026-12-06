@@ -3,6 +3,7 @@ package logstructured
 import (
 	"context"
 	"errors"
+	"sort"
 
 	"github.com/sirupsen/logrus"
 
@@ -234,12 +235,26 @@ func (l *LogStructured) Watch(ctx context.Context, revision int64) server.WatchR
 
 	var batch server.EventBatch
 	var err error
-
-	if revision == 0 {
+	// Subscribe before sampling the contiguous cursor. A history query may
+	// already see a later commit on the far side of an unresolved hole.
+	var head int64
+	var bounded bool
+	if log, ok := l.log.(interface{ WatchRevision() (int64, bool) }); ok {
+		head, bounded = log.WatchRevision()
+	}
+	if revision == 0 && bounded {
+		wr.CurrentRevision = head
+		batch.CurrentRev = head
+	} else if revision == 0 {
 		wr.CurrentRevision, err = l.CurrentRevision(ctx)
 		batch.CurrentRev = wr.CurrentRevision
 	} else {
 		batch, err = l.log.After(ctx, "", "", revision, 0)
+		if bounded && batch.CurrentRev > head {
+			end := sort.Search(len(batch.Events), func(i int) bool { return batch.Events[i].KV.ModRevision > head })
+			batch.Events = batch.Events[:end]
+			batch.CurrentRev = head
+		}
 		wr.CurrentRevision = batch.CurrentRev
 	}
 
@@ -265,11 +280,17 @@ func (l *LogStructured) Watch(ctx context.Context, revision int64) server.WatchR
 	result <- batch
 
 	rev := wr.CurrentRevision
+	if bounded {
+		rev = max(rev, revision)
+	}
 	go func() {
 		defer cancel()
 		defer close(result)
 		// always ensure we fully read the channel
 		for i := range readChan {
+			if bounded && i.CurrentRev <= wr.CurrentRevision {
+				continue
+			}
 			select {
 			case result <- i.After(rev):
 			case <-ctx.Done():
