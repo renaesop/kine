@@ -29,7 +29,7 @@ func TestBinlogConfig(t *testing.T) {
 		}
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	dsn, err := prepareConfig(base+"?kineCDCServerID=31&sql_mode=TRADITIONAL", tlsConfig)
+	dsn, err := prepareConfig(base+"?kineCDCServerID=31&kineCDCBatchWindow=8ms&sql_mode=TRADITIONAL", tlsConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,11 +37,37 @@ func TestBinlogConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.batchWindow != 8*time.Millisecond {
+		t.Fatalf("unexpected batch window %v", cfg.batchWindow)
+	}
 	if cfg.ServerID != 31 || cfg.TLSConfig.ServerName != "db.example" || cfg.TLSConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatal("replication connection did not retain ID or backend TLS settings")
 	}
-	if _, ok := dsn.Params["kineCDCServerID"]; ok || dsn.Params["sql_mode"] != "TRADITIONAL" {
+	if _, ok := dsn.Params["kineCDCServerID"]; ok || len(dsn.Params) != 1 || dsn.Params["sql_mode"] != "TRADITIONAL" {
 		t.Fatal("wrong SQL session parameters after extracting replication ID")
+	}
+}
+
+func TestBinlogBatchWindow(t *testing.T) {
+	for _, tc := range []struct {
+		query  string
+		window time.Duration
+		valid  bool
+	}{
+		{"kineCDCServerID=42", defaultCDCBatchWindow, true},
+		{"kineCDCServerID=42&kineCDCBatchWindow=0", 0, true},
+		{"kineCDCServerID=42&kineCDCBatchWindow=-1ms", 0, false},
+		{"kineCDCServerID=42&kineCDCBatchWindow=x", 0, false},
+		{"kineCDCBatchWindow=1ms", 0, false},
+	} {
+		dsn, err := prepareConfig("user@tcp(localhost:3306)/k8s?"+tc.query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := binlogConfig(dsn, nil)
+		if (err == nil) != tc.valid || (tc.valid && cfg.batchWindow != tc.window) {
+			t.Errorf("unexpected batch configuration for %q: %v", tc.query, err)
+		}
 	}
 }
 

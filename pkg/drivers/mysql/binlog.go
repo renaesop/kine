@@ -17,9 +17,20 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func binlogConfig(dsn *mysql.Config, backendTLS *tls.Config) (*replication.BinlogSyncerConfig, error) {
+const defaultCDCBatchWindow = 16 * time.Millisecond
+
+type cdcConfig struct {
+	replication.BinlogSyncerConfig
+	batchWindow time.Duration
+}
+
+func binlogConfig(dsn *mysql.Config, backendTLS *tls.Config) (*cdcConfig, error) {
+	window, hasWindow := dsn.Params["kineCDCBatchWindow"]
 	raw, ok := dsn.Params["kineCDCServerID"]
 	if !ok {
+		if hasWindow {
+			return nil, errors.New("kineCDCBatchWindow requires kineCDCServerID")
+		}
 		return nil, nil
 	}
 	delete(dsn.Params, "kineCDCServerID")
@@ -28,7 +39,15 @@ func binlogConfig(dsn *mysql.Config, backendTLS *tls.Config) (*replication.Binlo
 		return nil, errors.New("kineCDCServerID must be a unique nonzero uint32")
 	}
 
-	cfg := &replication.BinlogSyncerConfig{
+	batchWindow := defaultCDCBatchWindow
+	if hasWindow {
+		delete(dsn.Params, "kineCDCBatchWindow")
+		batchWindow, err = time.ParseDuration(window)
+		if err != nil || batchWindow < 0 {
+			return nil, errors.New("kineCDCBatchWindow must be a non-negative duration")
+		}
+	}
+	cfg := replication.BinlogSyncerConfig{
 		ServerID:         uint32(id),
 		Flavor:           "mysql",
 		Host:             dsn.Addr,
@@ -62,12 +81,12 @@ func binlogConfig(dsn *mysql.Config, backendTLS *tls.Config) (*replication.Binlo
 	} else if dsn.Net != "unix" {
 		return nil, fmt.Errorf("unsupported MySQL CDC network %q", dsn.Net)
 	}
-	return cfg, nil
+	return &cdcConfig{BinlogSyncerConfig: cfg, batchWindow: batchWindow}, nil
 }
 
 type binlogWatcher struct {
 	db     *sql.DB
-	cfg    replication.BinlogSyncerConfig
+	cfg    cdcConfig
 	schema string
 }
 
@@ -104,7 +123,7 @@ func (w *binlogWatcher) Watch(ctx context.Context, notify func(int64)) {
 	}
 }
 
-func streamBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerConfig, schema string, notify func(int64)) error {
+func streamBinlog(ctx context.Context, db *sql.DB, cfg cdcConfig, schema string, notify func(int64)) error {
 	pos, err := binlogPosition(ctx, db)
 	if err != nil {
 		return err
@@ -119,7 +138,7 @@ func streamBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerC
 		}
 		return rows.DecodeData(pos, data)
 	}
-	syncer := replication.NewBinlogSyncer(cfg)
+	syncer := replication.NewBinlogSyncer(cfg.BinlogSyncerConfig)
 	defer syncer.Close()
 	stream, err := syncer.StartSync(pos)
 	if err != nil {
@@ -133,6 +152,11 @@ func streamBinlog(ctx context.Context, db *sql.DB, cfg replication.BinlogSyncerC
 	}
 	notify(latest)
 	logrus.Infof("Watching MySQL binlog for %s.kine", schema)
+	if cfg.batchWindow > 0 {
+		batch := &commitBatch{window: cfg.batchWindow, notify: notify}
+		defer batch.flush()
+		notify = batch.add
+	}
 	var maxRev int64
 	for {
 		event, err := stream.GetEvent(ctx)

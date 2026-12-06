@@ -25,9 +25,16 @@ privileges in addition to its normal database grants. The replication
 connection can read binlog data for the entire source. It uses the endpoint
 credentials and TLS settings. [MySQL replication account](https://dev.mysql.com/doc/refman/8.0/en/replication-howto-repuser.html) · [Binary log status](https://dev.mysql.com/doc/refman/8.4/en/show-binary-log-status.html)
 
-One listener per backend follows the binlog and wakes the SQL reader when a
-transaction commits inserts into its `kine` table. The SQL reader fetches
-revisions in order and sends batches through the existing watch broadcaster.
+One listener per backend follows committed inserts into its `kine` table.
+The first commit after an idle window wakes the SQL reader immediately.
+Further commits share one wakeup at the end of the window, including a final
+partial batch when writes stop. The default `kineCDCBatchWindow=16ms` limits
+binlog-triggered wakeups during sustained writes. Append
+`&kineCDCBatchWindow=0` to the CDC endpoint for immediate per-commit wakeups,
+or use a positive Go duration to tune the latency/query-count tradeoff.
+Local-write notifications and the periodic SQL fallback operate independently.
+
+The SQL reader fetches revisions in order and sends batches through the existing watch broadcaster.
 Historical reads, gap handling and compaction use the same SQL path. Periodic
 polls continue at `--datastore-poll-interval` (default 1s). A disconnected
 listener retries after five seconds at the current binlog position. SQL can
