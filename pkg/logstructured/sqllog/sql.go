@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -368,6 +369,13 @@ func (s *SQLLog) After(ctx context.Context, key, end string, revision, limit int
 		return batch, err
 	}
 
+	if s.RevisionWatcher != nil {
+		// Historical watches must hide the same rolled-back revision
+		// placeholders as the live broadcaster.
+		batch.Events = slices.DeleteFunc(batch.Events, func(event *server.Event) bool {
+			return s.d.IsFill(event.KV.Key)
+		})
+	}
 	return batch, nil
 }
 

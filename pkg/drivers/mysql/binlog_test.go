@@ -259,6 +259,13 @@ func TestCDCOutOfOrderCommit(t *testing.T) {
 					}
 				}
 			}
+			if scenario == "rollback" {
+				replay := reader.Watch(ctx, low)
+				batch := <-replay.Eventc
+				if len(batch.Events) != 1 || batch.Events[0].KV.ModRevision != high || batch.Events[0].KV.Key != prefix+"high" {
+					t.Fatalf("unexpected rollback replay: %+v", batch)
+				}
+			}
 		})
 	}
 }
