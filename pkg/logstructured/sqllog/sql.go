@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +24,17 @@ import (
 
 const minCompactBatchSize = 100
 
+// RevisionWatcher supplies a contiguous starting revision and hints about new
+// commits. Hints may arrive out of revision order.
+type RevisionWatcher interface {
+	StartRevision(context.Context) (int64, error)
+	Watch(context.Context, func(int64))
+}
+
 type SQLLog struct {
 	sync.RWMutex
+	RevisionWatcher RevisionWatcher
+	watchRevision   atomic.Int64
 
 	d                     server.Dialect
 	wg                    *sync.WaitGroup
@@ -359,6 +369,13 @@ func (s *SQLLog) After(ctx context.Context, key, end string, revision, limit int
 		return batch, err
 	}
 
+	if s.RevisionWatcher != nil {
+		// Historical watches must hide the same rolled-back revision
+		// placeholders as the live broadcaster.
+		batch.Events = slices.DeleteFunc(batch.Events, func(event *server.Event) bool {
+			return s.d.IsFill(event.KV.Key)
+		})
+	}
 	return batch, nil
 }
 
@@ -495,15 +512,24 @@ func RowsToEvents(rows *sql.Rows, val, prev bool) (server.EventBatch, int64, err
 			batch.Events = append(batch.Events, event)
 		}
 	}
-	return batch, compact, nil
+	return batch, compact, rows.Err()
 }
 
 func (s *SQLLog) Watch(ctx context.Context) <-chan server.EventBatch {
 	return s.broadcaster.Watch(ctx, s.startWatch)
 }
 
+// WatchRevision returns the contiguous cursor for logs with out-of-order commit hints.
+func (s *SQLLog) WatchRevision() (int64, bool) {
+	return s.watchRevision.Load(), s.RevisionWatcher != nil
+}
+
 func (s *SQLLog) startWatch() (chan server.EventBatch, error) {
-	pollStart, err := s.d.CurrentRevision(s.ctx)
+	start := s.d.CurrentRevision
+	if s.RevisionWatcher != nil {
+		start = s.RevisionWatcher.StartRevision
+	}
+	pollStart, err := start(s.ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -529,7 +555,11 @@ func (s *SQLLog) startWatch() (chan server.EventBatch, error) {
 
 	c := make(chan server.EventBatch)
 	s.wg.Add(1)
+	s.watchRevision.Store(pollStart)
 	go s.poll(c, pollStart)
+	if s.RevisionWatcher != nil {
+		s.wg.Go(func() { s.RevisionWatcher.Watch(s.ctx, s.notifyRevision) })
+	}
 	return c, nil
 }
 
@@ -573,8 +603,8 @@ func (s *SQLLog) poll(result chan server.EventBatch, pollStart int64) {
 			stmt, err = s.d.PrepareAfter(s.ctx, s.pollBatchSize)
 			if err != nil {
 				logrus.Errorf("Failed to prepare to list latest changes: %v", err)
+				continue
 			}
-			continue
 		}
 
 		rows, err := s.d.QueryAfter(s.ctx, stmt, pollRevision)
@@ -618,7 +648,10 @@ func (s *SQLLog) poll(result chan server.EventBatch, pollStart int64) {
 				if trace {
 					logrus.Tracef("MODREVISION GAP: expected %v, got %v", next, event.KV.ModRevision)
 				}
-				if canSkipRevision(next, skip, skipTime) {
+				// MySQL can hold a lower auto-increment ID in an open transaction
+				// past this timeout. Only a visible row (including a committed
+				// gap fill) proves that revision has been resolved.
+				if s.RevisionWatcher == nil && canSkipRevision(next, skip, skipTime) {
 					// This situation should never happen, but we have it here as a fallback just for unknown reasons
 					// we don't want to pause all watches forever
 					logrus.Errorf("GAP %s, revision=%d, delete=%v, next=%d", event.KV.Key, event.KV.ModRevision, event.Delete, next)
@@ -678,6 +711,9 @@ func (s *SQLLog) poll(result chan server.EventBatch, pollStart int64) {
 		if saveLast {
 			s.currentRev.CompareAndSwap(pollRevision, rev)
 			pollRevision = rev
+			if s.RevisionWatcher != nil {
+				s.watchRevision.Store(rev)
+			}
 			if len(sequential) > 0 {
 				result <- server.EventBatch{CurrentRev: pollRevision, Events: sequential}
 			}
